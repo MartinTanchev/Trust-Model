@@ -1,0 +1,65 @@
+[package]
+name = "ai-ca"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "ai_ca"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ai-ca-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "ai-ca-cli"
+path = "src/cli/main.rs"
+
+[dependencies]
+# Async runtime
+tokio = { version = "1", features = ["full"] }
+
+# Web framework
+axum = { version = "0.7", features = ["json"] }
+tower = "0.4"
+tower-http = { version = "0.5", features = ["trace", "cors"] }
+
+# Database
+sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "json"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Crypto
+sha3 = "0.10"
+digest = "0.10"
+oqs = { version = "0.9", default-features = false, features = ["dilithium"] }
+rand = "0.8"
+hex = "0.4"
+base64 = "0.22"
+
+# IDs and time
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+
+# Auth / API keys
+argon2 = "0.5"
+
+# Error handling
+thiserror = "1"
+anyhow = "1"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# CLI
+clap = { version = "4", features = ["derive", "env"] }
+reqwest = { version = "0.12", features = ["json"] }
+
+# Config
+dotenvy = "0.15"
+
+[dev-dependencies]
+axum-test = "14"

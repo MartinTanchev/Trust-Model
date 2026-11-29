@@ -1,75 +1,74 @@
-//! API error type. Internal errors are logged server-side and returned to the
-//! client as a generic message, so database details never leak.
+//! Crate-wide error type.
 
-use crate::policy::PolicyError;
-use axum::{
-    http::StatusCode,
-    response::{IntoResponse, Response},
-    Json,
-};
+use std::fmt;
 
-#[derive(Debug, thiserror::Error)]
-pub enum ApiError {
-    #[error("{0}")]
-    BadRequest(String),
-    #[error("{0}")]
-    Unauthorized(String),
-    #[error("{0}")]
-    Forbidden(String),
-    #[error("{0}")]
-    NotFound(String),
-    #[error("{0}")]
-    Conflict(String),
-    #[error("internal error")]
-    Internal(#[from] anyhow::Error),
+#[derive(Debug)]
+pub enum Error {
+    /// Malformed bytes or text.
+    Decode(String),
+    /// A cryptographic operation failed (bad key, RNG failure, AEAD tag mismatch).
+    Crypto(String),
+    /// A credential, grant, proof or signature did not verify.
+    Invalid(String),
+    /// The credential verified, but the local trust policy refuses it.
+    Denied(String),
+    /// The peer broke the protocol or closed the connection.
+    Protocol(String),
+    Io(std::io::Error),
 }
 
-impl ApiError {
-    pub fn bad_request(msg: impl Into<String>) -> Self {
-        Self::BadRequest(msg.into())
-    }
-    pub fn unauthorized(msg: impl Into<String>) -> Self {
-        Self::Unauthorized(msg.into())
-    }
-    pub fn forbidden(msg: impl Into<String>) -> Self {
-        Self::Forbidden(msg.into())
-    }
-    pub fn not_found(msg: impl Into<String>) -> Self {
-        Self::NotFound(msg.into())
-    }
-}
+pub type Result<T> = std::result::Result<T, Error>;
 
-impl From<sqlx::Error> for ApiError {
-    fn from(e: sqlx::Error) -> Self {
-        if let sqlx::Error::Database(db) = &e {
-            // 23505 = unique_violation
-            if db.code().as_deref() == Some("23505") {
-                return Self::Conflict("already registered".into());
-            }
+impl Error {
+    pub fn decode(msg: impl Into<String>) -> Self {
+        Self::Decode(msg.into())
+    }
+    pub fn crypto(msg: impl Into<String>) -> Self {
+        Self::Crypto(msg.into())
+    }
+    pub fn invalid(msg: impl Into<String>) -> Self {
+        Self::Invalid(msg.into())
+    }
+    pub fn denied(msg: impl Into<String>) -> Self {
+        Self::Denied(msg.into())
+    }
+    pub fn protocol(msg: impl Into<String>) -> Self {
+        Self::Protocol(msg.into())
+    }
+
+    /// The message without its category prefix (for sending to a peer).
+    pub fn message(&self) -> String {
+        match self {
+            Self::Decode(m) | Self::Crypto(m) | Self::Invalid(m) | Self::Denied(m) | Self::Protocol(m) => m.clone(),
+            Self::Io(e) => e.to_string(),
         }
-        Self::Internal(anyhow::Error::new(e))
     }
 }
 
-impl From<PolicyError> for ApiError {
-    fn from(e: PolicyError) -> Self {
-        Self::Forbidden(e.to_string())
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Decode(m) => write!(f, "decode error: {m}"),
+            Self::Crypto(m) => write!(f, "crypto error: {m}"),
+            Self::Invalid(m) => write!(f, "invalid: {m}"),
+            Self::Denied(m) => write!(f, "denied: {m}"),
+            Self::Protocol(m) => write!(f, "protocol error: {m}"),
+            Self::Io(e) => write!(f, "i/o error: {e}"),
+        }
     }
 }
 
-impl IntoResponse for ApiError {
-    fn into_response(self) -> Response {
-        let status = match &self {
-            Self::BadRequest(_) => StatusCode::BAD_REQUEST,
-            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
-            Self::Forbidden(_) => StatusCode::FORBIDDEN,
-            Self::NotFound(_) => StatusCode::NOT_FOUND,
-            Self::Conflict(_) => StatusCode::CONFLICT,
-            Self::Internal(e) => {
-                tracing::error!(error = ?e, "internal error");
-                StatusCode::INTERNAL_SERVER_ERROR
-            }
-        };
-        (status, Json(serde_json::json!({ "error": self.to_string() }))).into_response()
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
     }
 }

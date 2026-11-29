@@ -1,166 +1,236 @@
-# AI-CA
+# Trust-Model
 
-A certificate authority for AI agents. A bot needs a CA-signed certificate
-before other bots or services will accept its connections. What the
-certificate allows depends on the bot's trust level.
+**Post-quantum trust for AI agents.** A bot can't open a connection to a
+service that runs Trust-Model without a credential. What the credential
+lets it do depends on its trust level, and the service's own policy decides
+what each level may do there.
 
-All signatures are post-quantum: ML-DSA-65 (FIPS 204) via liboqs, with a separate
-FIPS 204 context string for each kind of signature.
+- **Offline-verifiable delegation chains.** Authority → owner → bot →
+  sub-agent. Each link can only *narrow* what the previous one allowed. No CA
+  server or database sits in the verification path.
+- **Self-certifying identities.** A bot's id is the hash of its own
+  ML-DSA-65 public key. Nobody can re-point it.
+- **Trust levels L0–L3**, with L3 earned by an auditor's attestation of the
+  bot's model weights.
+- **Transparency log.** An RFC 9162-style Merkle log with signed checkpoints,
+  inclusion receipts carried inside credentials, consistency proofs and signed
+  revocation lists. A leaked owner key cannot mint bots quietly.
+- **Encrypted, mutually authenticated channel.** Ephemeral ML-KEM-768 plus
+  ML-DSA-65 transcript signatures, then ChaCha20-Poly1305. Every request is
+  authorised against the caller's chain before your handler runs.
+- **Bots request their own credentials** over that same channel, using a
+  throwaway self-signed identity.
 
-## How it works
-
-1. **Owner** creates an account and gets an API key (shown once, stored as a hash).
-2. **Bot** generates its own ML-DSA-65 keypair. The secret key never leaves the bot.
-3. **Owner** registers the bot: its public key, the SHA3-256 of its model
-   weights, and the capabilities it may ever have (the *grant*).
-4. **Bot** requests a certificate by signing `(agent_id, timestamp, nonce,
-   capabilities, CA key id)` with its own key. No bearer token: possession of
-   the registered key is the authentication. Replays are rejected (nonce +
-   timestamp window).
-5. **CA** sets the trust level from the owner's verification status, checks
-   the requested capabilities against both the grant and the level table, and
-   issues a certificate binding the bot's public key. A new certificate
-   supersedes the old one.
-6. **Peers** verify the certificate offline against the pinned CA key, check
-   level and capabilities, and run a challenge-response handshake so a copied
-   certificate is useless without the bot's key.
+Built on audited RustCrypto primitives (`ml-dsa`, `ml-kem`,
+`chacha20poly1305`, `sha3`). No async runtime, no serde, no database,
+`#![forbid(unsafe_code)]`.
 
 ## Trust levels
 
-| Level | Meaning | Certificate lifetime |
+| Level | Meaning | How you get it |
 |---|---|---|
-| 0 `registered` | Owner has an account, identity not checked | 24 h |
-| 1 `verified_owner` | A CA operator verified the owner (`/admin/owners/:id/verify`) | 7 days |
+| L0 | Self-signed: same key as before, nothing more | Any bot, any time |
+| L1 | Owner is registered with an authority | Authority issues an owner grant at level 1 |
+| L2 | Owner's identity is verified | Authority issues an owner grant at level 2 |
+| L3 | L2, and the bot's model hash is attested by a trusted auditor | `tm attest` + `tm attach` |
 
-Capabilities per level (edit `policy::required_level` to change):
+Levels never go up along a chain. Which level an action needs is decided by
+the **relying party**, not the issuer:
 
-| Capability | Minimum level |
-|---|---|
-| `read_inventory` | 0 |
-| `order_products`, `control_equipment`, `custom:<name>` | 1 |
-| `spend_money`, `sign_contracts`, `trade_stocks` | reserved (not issued yet) |
+```text
+# shop.policy
+authority      authority.pub
+auditor        auditor.pub
+log            log.pub
+revocations    revoked.tmr max-age 600     # fail closed when missing or stale
+min-level      1
+require-logged 2                           # L2+ chains must carry log receipts
+allow orders.read   1                      # most specific rule wins,
+allow orders.*      2                      # unmatched actions are denied
+allow payments.*    3
+```
 
-A capability ends up in a certificate only if the owner granted it **and**
-the bot's level allows it. A request asking for anything else is refused
-outright, not silently trimmed. An empty request gives an identity-only
-certificate.
+## What a link can narrow
 
-## Run the CA
+Every grant carries:
 
-Needs Rust, PostgreSQL 13+, and cmake + a C compiler (liboqs is built from source).
+- **capabilities**: dotted names, with an optional trailing `.*`
+- **spend limit**: the largest amount one request may carry
+- **audience**: the peers this credential may be presented to
+- **max depth**: how many further delegations are allowed
+- **model hash**, and a **validity window**
+
+A child must be covered by its parent on every axis. It also can't outlive
+the parent, and its max depth must be strictly lower. `tm grant` refuses to
+create a link that would fail verification.
+
+## Quick start
 
 ```sh
-cp .env.example .env          # set DATABASE_URL, ADMIN_TOKEN
 cargo build --release
-./target/release/ai-ca-server init     # once: creates ca_pub.key / ca_sec.key (0600)
-./target/release/ai-ca-server          # runs migrations, serves on BIND_ADDR
+examples/demo.sh          # the whole story below, in separate processes over TCP
+cargo test                # unit tests + an end-to-end TCP test
+cargo run --release --example bench
 ```
 
-The server refuses to start if the CA key is missing, rather than silently
-creating a new root. Back up `ca_sec.key` offline. Put a TLS reverse proxy in
-front; the server binds to localhost by default.
+What `demo.sh` shows (actual output, trimmed; ids differ per run):
 
-With pm2: `pm2 start ecosystem.config.js` (reads secrets from `.env`).
+```text
+== The bot requests its own credential (it connects with a self-signed L0 identity)
+  [1] agent       'buyer-bot'  tm15ejndli44mrnjz3q3h6nf3lnmiqcb7t2tt4js3qtbxqgnxlpovia
+        caps   orders.create,orders.read,payments.spend
+        limits max-depth 1, spend-limit 5000
+== An unenrolled key is refused
+  tm: denied: issuer said: tm1d2egifv23rm3 is not enrolled
+== Bot (L2): orders yes, payments no
+  OK: done: orders.create
+  DENIED: payments.spend needs L3 audited model here; 'buyer-bot' is L2 verified owner
+== An auditor attests the bot's model: Level 3
+  OK: done: payments.spend
+  DENIED: amount 5001 exceeds the chain's spend limit 5000
+  DENIED: 'buyer-bot' holds no capability for inventory.read
+== The bot spins up a read-only sub-agent (must be logged to be accepted)
+  tm: denied: server refused us: 'buyer-bot/reader' has grants missing from the transparency log
+  OK: done: orders.read
+  DENIED: 'buyer-bot/reader' holds no capability for orders.create
+== Revoke the bot. The shop reloads its policy; bot and sub-agent are both refused
+  tm: denied: server refused us: 'buyer-bot': grant 0456e3d565c1 in its chain is revoked
+  tm: denied: server refused us: 'buyer-bot/reader': grant 0456e3d565c1 in its chain is revoked
+```
 
-## Walkthrough (CLI)
+## The flow
 
 ```sh
-CLI=./target/release/ai-ca-cli
-export AI_CA_URL=http://127.0.0.1:8181
+tm keygen authority; tm keygen owner; tm keygen bot; tm keygen log; tm keygen auditor
 
-# Pin the CA key (compare the key id with the operator out of band)
-$CLI fetch-ca --out ca.pub
+# Authority vouches for the owner (L2), and the grant is logged
+tm owner-grant --authority authority.key --owner owner.pub --name acme --level 2 \
+   --caps 'orders.*,payments.*' --spend 100000 --depth 2 --out owner.cred
+tm log append --dir log --log-key log.key --cred owner.cred
 
-# Owner
-$CLI register-owner --email you@example.com --name "You"
-export AI_CA_API_KEY=aica_...
+# Owner enrolls the bot and runs an issuer
+tm enroll --dir enroll --agent bot.pub --name buyer-bot --caps orders.create,payments.spend \
+   --spend 5000 --ttl 3600 --model-file weights.bin
+tm issuer --listen 0.0.0.0:7401 --key owner.key --cred owner.cred --enroll enroll \
+   --policy issuer.policy --log log --log-key log.key
 
-# Bot keys, generated where the bot runs
-$CLI keygen --out bot1
+# The bot asks for its credential (renew the same way before it expires)
+tm request --issuer owner-host:7401 --key bot.key --name buyer-bot --policy bot.policy \
+   --model-file weights.bin --out bot.cred
 
-# Register the bot
-$CLI register-agent --name bot1 --public-key bot1.pub \
-     --model-file ./weights.safetensors --model-label my-model-v1 \
-     --allow read_inventory,order_products
+# Optional: model audit -> L3
+tm attest --auditor auditor.key --model-file weights.bin --statement "passed eval v3" --out bot.att
+tm attach --cred bot.cred --att bot.att
 
-# Bot asks for a certificate
-$CLI request-cert --agent-id <agent_id> --key bot1 --ca ca.pub \
-     --caps read_inventory --out cert.json
-# --caps order_products is refused until the owner is Level 1:
-$CLI verify-owner --admin-token $ADMIN_TOKEN --owner-id <owner_id> --reference kyc-123
-
-# Two certified bots talking
-$CLI listen  --cert server.json --key bot2 --ca ca.pub --require read_inventory
-$CLI connect --addr 127.0.0.1:9000 --cert cert.json --key bot1 --ca ca.pub --online-check
-
-# Owner controls
-$CLI suspend --agent-id <agent_id>        # revokes current certs, blocks new ones
-$CLI revoke  --cert-id <cert_id> --reason "key leaked"
-$CLI status  --cert-id <cert_id>
-$CLI inspect --cert cert.json --ca ca.pub # offline verification
+# Use it
+tm call --connect shop:7402 --key bot.key --cred bot.cred --policy bot.policy \
+   --action payments.spend --amount 4999
 ```
 
-## API
+As a library, a service is about ten lines:
 
-| Method | Path | Auth |
-|---|---|---|
-| GET | `/ca` | none |
-| POST | `/owners` | none |
-| GET | `/owners/me` | owner |
-| POST | `/admin/owners/:id/verify` | admin |
-| POST / GET | `/agents` | owner |
-| GET | `/agents/:id` | owner |
-| PUT | `/agents/:id/capabilities` | owner (revokes current certs) |
-| POST | `/agents/:id/suspend`, `/agents/:id/activate` | owner |
-| POST | `/certificates` | bot signature |
-| GET | `/certificates/:id`, `/certificates/:id/status` | none |
-| POST | `/certificates/:id/revoke` | owner |
-
-Errors are `{"error": "..."}`. Internal errors are logged, never returned.
-
-## Formats
-
-Signed bytes use a fixed binary layout (see `crypto.rs`), not JSON, so a
-verifier in another language can rebuild them exactly: big-endian integers,
-u32 length-prefixed byte strings, capabilities sorted by their string form.
-
-Handshake (`handshake.rs`), over length-prefixed JSON frames:
-
-```
-C -> S  client_hello  {cert_c, nonce_c}
-S -> C  server_hello  {cert_s, nonce_s, sig_s}       or reject
-C -> S  client_finish {sig_c}
-S -> C  accept                                       or reject
-
-T     = SHA3-256(cert_c, nonce_c, cert_s, nonce_s)
-sig_s = ML-DSA.Sign(sk_s, "server" || T, ctx = "ai-ca/v1/handshake")
-sig_c = ML-DSA.Sign(sk_c, "client" || T, ctx = "ai-ca/v1/handshake")
+```rust
+let mut chan = channel::accept(tcp, &my_identity, &policy, app::now())?;
+app::serve(&mut chan, &policy, |peer, req| {
+    // only reached if peer's chain covers req.action, its level meets the
+    // policy, and req.amount is within the chain's spend limit
+    Ok(handle(peer, req))
+})?;
 ```
 
-## Limits (by design, for now)
+## Protocol
 
-- **The model hash is the owner's claim.** The CA never sees the weights.
-  Real model attestation (TEE quotes, signed builds) would be a higher level.
-- **The handshake authenticates; it does not encrypt.** It is not bound to
-  the channel, so run it inside TLS or add a key exchange (e.g. ML-KEM into
-  the transcript) before trusting later bytes on an untrusted network.
-- **Revocation is online only.** Peers either call `/certificates/:id/status`
-  or rely on short lifetimes. No signed CRL yet.
-- **Level 1 verification is manual.** The operator records a reference to
-  evidence checked elsewhere.
-- **Owner registration is open.** Add rate limiting / email confirmation at
-  the proxy before exposing it publicly.
-- **CA secret key is a file.** Move it to an HSM / KMS for production.
-- **Owner email stays in the database, not in certificates.** Certificates
-  carry `owner_id` only.
+Handshake (SIGMA-I over a KEM):
 
-## Tests
+```text
+C -> S  ClientHello   nonce_c, ek_c                   (fresh ML-KEM-768 key)
+S -> C  ServerHello   nonce_s, ct, AEAD_hs(cred_s, sig_s)
+C -> S  ClientAuth    AEAD_hs(cred_c, sig_c)
+S -> C  Verdict       AEAD_app(accept | reject: reason)
 
-```sh
-cargo test
+th1 = H(ClientHello, nonce_s, ct)       hs  = SHAKE256-KDF("hs",  ss, th1)
+sig_s = ML-DSA(sk_s, "server", th1, cred_s)    th2 = H(th1, ServerAuth)
+sig_c = ML-DSA(sk_c, "client", th2, cred_c)    th3 = H(th2, ClientAuth)
+                                        app = SHAKE256-KDF("app", ss, th3) -> c2s, s2c, exporter
 ```
 
-Unit tests cover capability parsing, the level policy, signing and
-tampering, wrong-CA and expiry rejection, and the handshake (success,
-missing capability, level too low, stolen certificate, foreign CA). They
-need no database.
+- Both sides prove possession of the key their credential names, bound to
+  this session. A copied credential file is worthless.
+- Forward secrecy: the ML-KEM key lives for a single handshake.
+- Credentials travel encrypted. The client checks the server before sending
+  its own credential, so the client's identity is hidden even from an active
+  attacker. The server's identity is hidden from passive observers only.
+- Every ML-DSA signature uses a FIPS 204 context string for its purpose
+  (`tm/v1/grant`, `tm/v1/handshake`, `tm/v1/checkpoint`, ...), so a
+  signature made for one purpose never verifies as another.
+- Records: ChaCha20-Poly1305 with a per-direction 64-bit counter nonce.
+  Replays and reordering fail authentication.
+
+Encoding: every signed or hashed object uses one canonical binary layout
+(`enc.rs`: big-endian integers, u32 length prefixes, canonical ordering
+enforced on decode). Files are PEM-style armor (`-----BEGIN TM CREDENTIAL-----`).
+
+Log: `leaf = SHA3-256(0x00 || entry)`, `node = SHA3-256(0x01 || l || r)`,
+with the RFC 9162 tree shape and proof algorithms. Tests cover every tree
+size from 1 to 33, including rejection of forked histories. Several
+processes can share a log directory: every write takes a file lock and
+reloads, and refuses to continue if the file no longer extends what it saw.
+
+## Numbers
+
+Release build, measured with `examples/bench.rs` on a Linux cloud VM:
+
+| Operation | Time |
+|---|---|
+| ML-DSA-65 sign (hedged) | 0.70 ms |
+| ML-DSA-65 verify | 0.16 ms |
+| Verify a 3-link credential | 0.52 ms |
+| Full handshake, both sides | 3.3 ms |
+
+Public key 1,952 B, signature 3,309 B. A credential is roughly 5.4 KB per
+link (binary), most of it the public key and signature.
+
+## Layout
+
+```text
+src/
+  enc.rs         canonical encoding, hex/base64/base32, armor
+  crypto.rs      ML-DSA-65, ML-KEM-768, ChaCha20-Poly1305, SHA3/SHAKE KDF, key ids
+  capability.rs  capability patterns and set coverage
+  grant.rs       grants, attestations, credentials, chain verification, levels
+  log.rs         Merkle log, receipts, checkpoints, revocation lists, file store
+  policy.rs      relying-party policy: admission + per-action authorisation
+  channel.rs     handshake and encrypted records
+  app.rs         request/response with authorisation
+  issuer.rs      enrollment and online issuance
+  bin/tm.rs      CLI
+tests/e2e.rs     full lifecycle over TCP
+examples/        demo.sh, bench.rs
+```
+
+## Limits (honest)
+
+- **The protocol is new and unaudited.** The primitives are audited, but how
+  they're combined is not. A Tamarin model of the handshake and the chain
+  rules is the obvious next step.
+- **An attestation is about a hash, not a running process.** L3 proves an
+  auditor vouched for some weights. It doesn't prove the bot is running
+  them; that needs TEE remote attestation bound into the handshake.
+- **Spend limits apply per request, not in total.** A total budget needs
+  state at the relying party.
+- **Revocation is pull-based.** Peers load signed lists and fail closed when
+  they're stale. There's no push or OCSP-style lookup.
+- **The log has no witnesses.** A split view (one history shown to some
+  peers, another to others) is only caught by comparing checkpoints
+  (`tm log consistency`). There's no gossip or cosigning yet.
+- **No key rotation.** Rotating means re-enrolling under a new key. KERI-style
+  pre-rotation would fit well here.
+- **Clocks matter.** Validity checks allow 120 s of skew.
+- **Secret key files are not encrypted at rest** (mode 0600 only).
+- **Pure post-quantum, no classical hybrid.** Adding X25519 (X-Wing) is a
+  contained change in `crypto.rs` and `channel.rs`.
+
+## History
+
+v0.x was an HTTP CA backed by Postgres. Certificates didn't bind the bot's
+key and requests weren't authenticated. v1 replaces it with this design.

@@ -1,6 +1,3 @@
 /target
-.env
-# CA and bot secret keys (bot public keys are *.pub and are safe to share)
+# secret keys (public keys *.pub, credentials and policies are safe to share)
 *.key
-# issued certificates from local testing
-cert*.json

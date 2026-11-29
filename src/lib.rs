@@ -1,26 +1,29 @@
-//! AI-CA: a certificate authority for AI agents.
+//! # Trust-Model
 //!
-//! An owner registers a bot together with the bot's own ML-DSA-65 public key
-//! and the capabilities it may ever have. The bot then asks the CA for a
-//! short-lived certificate by signing the request with its secret key. The
-//! certificate's trust level comes from the owner's verification status, and
-//! its capabilities must pass both the owner's grant and the level policy.
-//! Peers verify the certificate offline against the pinned CA key and run a
-//! challenge-response handshake, so a copied certificate is useless without
-//! the bot's key.
+//! Post-quantum trust for AI agents.
 //!
-//! Modules:
-//! - `model`     certificates, requests, trust levels, capabilities
-//! - `crypto`    keys, canonical signing encodings, offline verification
-//! - `policy`    capability rules per trust level
-//! - `handshake` mutual authentication between certified peers
-//! - `api`, `auth`, `db`, `error`  the CA server
+//! A bot holds its own ML-DSA-65 key. Its **credential** is a chain of
+//! signed grants from a trust anchor down to that key: authority → owner →
+//! bot → sub-agent, each link only able to narrow what the previous one
+//! allowed. Anyone can verify a credential offline.
+//!
+//! - [`grant`]: grants, credentials, model attestations, chain verification, trust levels
+//! - [`policy`]: what a relying party trusts and what each level may do there
+//! - [`channel`]: mutually authenticated ML-KEM-768 + ML-DSA-65 handshake, encrypted records
+//! - [`app`]: request/response with per-request authorisation
+//! - [`issuer`]: how a bot requests its credential from its owner
+//! - [`log`]: transparency log with inclusion/consistency proofs and revocation lists
+//! - [`capability`], [`crypto`], [`enc`]: building blocks
 
-pub mod api;
-pub mod auth;
+#![forbid(unsafe_code)]
+
+pub mod app;
+pub mod capability;
+pub mod channel;
 pub mod crypto;
-pub mod db;
+pub mod enc;
 pub mod error;
-pub mod handshake;
-pub mod model;
+pub mod grant;
+pub mod issuer;
+pub mod log;
 pub mod policy;

@@ -1,177 +1,320 @@
-//! ML-DSA-65 keys, canonical signing encodings, and offline certificate verification.
+//! Thin wrappers over audited RustCrypto primitives.
+//!
+//! - Signatures: ML-DSA-65 (FIPS 204), hedged (randomised) signing, and a
+//!   distinct FIPS 204 context string for every kind of signed object.
+//! - Key exchange: ML-KEM-768 (FIPS 203), ephemeral per connection.
+//! - Hashing: SHA3-256; key derivation: SHAKE256 with length-prefixed inputs.
+//! - Records: ChaCha20-Poly1305.
 
-use crate::model::{Capability, Certificate, CERT_VERSION};
-use anyhow::{anyhow, bail, Context, Result};
-use oqs::sig::{Algorithm, Sig};
-use rand::RngCore;
+use crate::enc::{self, Reader, Writer};
+use crate::error::{Error, Result};
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, KeyInit as _};
+use ml_dsa::{EncodedVerifyingKey, ExpandedSigningKey, MlDsa65, B32};
+use ml_kem::kem::{Decapsulate, Encapsulate, Kem};
+use ml_kem::{KeyExport as _, MlKem768, TryKeyInit as _};
 use sha3::{Digest, Sha3_256};
+use shake::digest::{ExtendableOutput, Update, XofReader};
+use shake::Shake256;
 use std::fmt;
-use std::io::{Read, Write};
 use std::path::Path;
-use uuid::Uuid;
 
-pub const ALGORITHM: Algorithm = Algorithm::MlDsa65;
-pub const ALGORITHM_NAME: &str = "ML-DSA-65";
+pub const SIG_ALG: &str = "ML-DSA-65";
+pub const KEM_ALG: &str = "ML-KEM-768";
+pub const PUBLIC_KEY_LEN: usize = 1952;
+pub const SIGNATURE_LEN: usize = 3309;
+pub const KEM_EK_LEN: usize = 1184;
+pub const KEM_CT_LEN: usize = 1088;
 
-// FIPS 204 context strings. Each kind of signed message gets its own, so a
-// signature made for one purpose can never be replayed as another.
-pub const CTX_CERT: &[u8] = b"ai-ca/v1/certificate";
-pub const CTX_REQUEST: &[u8] = b"ai-ca/v1/cert-request";
-pub const CTX_HANDSHAKE: &[u8] = b"ai-ca/v1/handshake";
-const CTX_KEY_CHECK: &[u8] = b"ai-ca/v1/key-check";
+/// FIPS 204 context strings. A signature made for one purpose never verifies
+/// as another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ctx {
+    Grant,
+    Attestation,
+    Checkpoint,
+    Revocations,
+    Handshake,
+    #[cfg(test)]
+    Test,
+}
 
-/// Allowed clock difference between bots, peers and the CA.
-pub const CLOCK_SKEW_SECS: i64 = 120;
+impl Ctx {
+    fn bytes(self) -> &'static [u8] {
+        match self {
+            Ctx::Grant => b"tm/v1/grant",
+            Ctx::Attestation => b"tm/v1/attestation",
+            Ctx::Checkpoint => b"tm/v1/checkpoint",
+            Ctx::Revocations => b"tm/v1/revocations",
+            Ctx::Handshake => b"tm/v1/handshake",
+            #[cfg(test)]
+            Ctx::Test => b"tm/v1/test",
+        }
+    }
+}
 
-fn sig_impl() -> Result<Sig> {
-    oqs::init();
-    Sig::new(ALGORITHM).map_err(|e| anyhow!("failed to initialise {ALGORITHM_NAME}: {e:?}"))
+pub fn random<const N: usize>() -> Result<[u8; N]> {
+    let mut b = [0u8; N];
+    getrandom::fill(&mut b).map_err(|e| Error::crypto(format!("OS RNG failed: {e}")))?;
+    Ok(b)
 }
 
 // ============================================================================
-// HASHING / RANDOMNESS / TIME
+// HASHING / KDF
 // ============================================================================
 
-pub fn sha3_256(data: &[u8]) -> [u8; 32] {
+/// SHA3-256 over length-prefixed parts, with a domain label first.
+pub fn hash(domain: &str, parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = Sha3_256::new();
+    for p in std::iter::once(domain.as_bytes()).chain(parts.iter().copied()) {
+        Digest::update(&mut h, (p.len() as u32).to_be_bytes());
+        Digest::update(&mut h, p);
+    }
+    h.finalize().into()
+}
+
+/// Raw SHA3-256 (Merkle tree nodes, file hashing).
+pub fn sha3(data: &[u8]) -> [u8; 32] {
     Sha3_256::digest(data).into()
 }
 
-/// Identifier of a public key: SHA3-256 of its bytes.
-pub fn key_id(public_key: &[u8]) -> Vec<u8> {
-    sha3_256(public_key).to_vec()
-}
-
-/// Stream a file through SHA3-256 (for model weights, which can be large).
-pub fn hash_file(path: &Path) -> Result<[u8; 32]> {
-    let mut file = std::fs::File::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let mut hasher = Sha3_256::new();
+pub fn sha3_file(path: &Path) -> Result<[u8; 32]> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let mut h = Sha3_256::new();
     let mut buf = vec![0u8; 1 << 16];
     loop {
-        let n = file.read(&mut buf).context("failed to read model file")?;
+        let n = f.read(&mut buf)?;
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        Digest::update(&mut h, &buf[..n]);
     }
-    Ok(hasher.finalize().into())
+    Ok(h.finalize().into())
 }
 
-pub fn random_bytes(n: usize) -> Vec<u8> {
-    let mut v = vec![0u8; n];
-    rand::rngs::OsRng.fill_bytes(&mut v);
-    v
+/// SHAKE256-based KDF: `out = SHAKE256(lp("tm/v1/kdf") || lp(label) || lp(part)...)`.
+pub fn kdf<const N: usize>(label: &str, parts: &[&[u8]]) -> [u8; N] {
+    let mut x = Shake256::default();
+    for p in [b"tm/v1/kdf".as_slice(), label.as_bytes()]
+        .into_iter()
+        .chain(parts.iter().copied())
+    {
+        x.update(&(p.len() as u32).to_be_bytes());
+        x.update(p);
+    }
+    let mut out = [0u8; N];
+    x.finalize_xof().read(&mut out);
+    out
 }
 
-pub fn unix_now() -> i64 {
-    chrono::Utc::now().timestamp()
+/// Constant-time equality.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 // ============================================================================
-// KEYS
+// KEY IDS
 // ============================================================================
 
-/// An ML-DSA-65 keypair. Used both for the CA and for each bot.
-pub struct KeyPair {
-    public_key: Vec<u8>,
-    secret_key: Vec<u8>,
+/// Self-certifying identifier: SHA3-256 of the public key. A key id can only
+/// ever name the key it was derived from, so nobody can re-point it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct KeyId(pub [u8; 32]);
+
+impl KeyId {
+    pub fn of(public_key: &PublicKey) -> Self {
+        Self(hash("tm/v1/key-id", &[&public_key.0]))
+    }
+
+    /// Short form for humans: first 12 characters after the prefix.
+    pub fn short(&self) -> String {
+        let s = self.to_string();
+        s[..15].to_string()
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        let body = s
+            .trim()
+            .strip_prefix("tm1")
+            .ok_or_else(|| Error::decode("key id must start with tm1"))?;
+        let bytes = enc::unbase32(body)?;
+        Ok(Self(
+            bytes.try_into().map_err(|_| Error::decode("key id has wrong length"))?,
+        ))
+    }
 }
 
-impl fmt::Debug for KeyPair {
+impl fmt::Display for KeyId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("KeyPair")
-            .field("key_id", &hex::encode(self.key_id()))
-            .finish_non_exhaustive()
+        write!(f, "tm1{}", enc::base32(&self.0))
     }
 }
 
-impl KeyPair {
+impl fmt::Debug for KeyId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "KeyId({})", self.short())
+    }
+}
+
+// ============================================================================
+// SIGNATURES
+// ============================================================================
+
+/// An ML-DSA-65 public key (validated encoding).
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct PublicKey(Vec<u8>);
+
+impl PublicKey {
+    pub fn from_bytes(b: &[u8]) -> Result<Self> {
+        if b.len() != PUBLIC_KEY_LEN {
+            return Err(Error::decode(format!(
+                "{SIG_ALG} public key must be {PUBLIC_KEY_LEN} bytes"
+            )));
+        }
+        Ok(Self(b.to_vec()))
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn id(&self) -> KeyId {
+        KeyId::of(self)
+    }
+
+    /// True only for a valid signature over `msg` in context `ctx`.
+    pub fn verify(&self, ctx: Ctx, msg: &[u8], sig: &[u8]) -> bool {
+        let Ok(enc) = EncodedVerifyingKey::<MlDsa65>::try_from(&self.0[..]) else {
+            return false;
+        };
+        let Ok(sig) = ml_dsa::Signature::<MlDsa65>::try_from(sig) else {
+            return false;
+        };
+        ml_dsa::VerifyingKey::<MlDsa65>::decode(&enc).verify_with_context(msg, ctx.bytes(), &sig)
+    }
+
+    pub fn to_armor(&self) -> String {
+        enc::armor("PUBLIC KEY", &self.0)
+    }
+
+    pub fn from_armor(text: &str) -> Result<Self> {
+        Self::from_bytes(&enc::dearmor("PUBLIC KEY", text)?)
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let text =
+            std::fs::read_to_string(path).map_err(|e| Error::decode(format!("cannot read {}: {e}", path.display())))?;
+        Self::from_armor(&text)
+    }
+}
+
+impl fmt::Debug for PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PublicKey({})", self.id().short())
+    }
+}
+
+/// An ML-DSA-65 signing key, stored as its 32-byte FIPS 204 seed. The seed
+/// and the expanded key are wiped on drop.
+pub struct SigningKey {
+    seed: [u8; 32],
+    // Boxed: the expanded key is tens of KB and should not live on the stack.
+    inner: Box<ExpandedSigningKey<MlDsa65>>,
+    public: PublicKey,
+}
+
+impl Drop for SigningKey {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.seed);
+    }
+}
+
+impl SigningKey {
     pub fn generate() -> Result<Self> {
-        let sig = sig_impl()?;
-        let (pk, sk) = sig
-            .keypair()
-            .map_err(|e| anyhow!("{ALGORITHM_NAME} key generation failed: {e:?}"))?;
-        Ok(Self {
-            public_key: pk.into_vec(),
-            secret_key: sk.into_vec(),
-        })
+        let mut seed = random::<32>()?;
+        let k = Self::from_seed(&seed);
+        zeroize::Zeroize::zeroize(&mut seed);
+        Ok(k)
     }
 
-    /// Build from raw bytes, checking lengths and that the two halves match.
-    pub fn from_bytes(public_key: Vec<u8>, secret_key: Vec<u8>) -> Result<Self> {
-        let sig = sig_impl()?;
-        if sig.public_key_from_bytes(&public_key).is_none() {
-            bail!("public key has the wrong length for {ALGORITHM_NAME}");
+    pub fn from_seed(seed: &[u8; 32]) -> Self {
+        let inner = Box::new(ExpandedSigningKey::<MlDsa65>::from_seed(&B32::from(*seed)));
+        let public = PublicKey(inner.verifying_key().encode().to_vec());
+        Self {
+            seed: *seed,
+            inner,
+            public,
         }
-        if sig.secret_key_from_bytes(&secret_key).is_none() {
-            bail!("secret key has the wrong length for {ALGORITHM_NAME}");
-        }
-        let kp = Self { public_key, secret_key };
-        let probe = kp.sign(CTX_KEY_CHECK, b"probe")?;
-        if !verify(&kp.public_key, CTX_KEY_CHECK, b"probe", &probe)? {
-            bail!("public and secret key do not belong together");
-        }
-        Ok(kp)
     }
 
-    pub fn load(pub_path: &Path, sec_path: &Path) -> Result<Self> {
-        let pk = read_hex_file(pub_path)?;
-        let sk = read_hex_file(sec_path)?;
-        Self::from_bytes(pk, sk)
+    pub fn public(&self) -> &PublicKey {
+        &self.public
     }
 
-    /// Write both halves as hex. Refuses to overwrite existing files; the
-    /// secret key file is created with mode 0600 on Unix.
-    pub fn save_new(&self, pub_path: &Path, sec_path: &Path) -> Result<()> {
-        write_new_file(pub_path, hex::encode(&self.public_key).as_bytes(), 0o644)?;
-        write_new_file(sec_path, hex::encode(&self.secret_key).as_bytes(), 0o600)?;
+    pub fn id(&self) -> KeyId {
+        self.public.id()
+    }
+
+    /// Hedged ML-DSA signing (fresh randomness mixed into each signature).
+    pub fn sign(&self, ctx: Ctx, msg: &[u8]) -> Result<Vec<u8>> {
+        let sig = self
+            .inner
+            .sign_randomized(msg, ctx.bytes(), &mut getrandom::SysRng)
+            .map_err(|_| Error::crypto("ML-DSA signing failed"))?;
+        Ok(sig.encode().to_vec())
+    }
+
+    /// Secret key file: armored `{version, alg, seed}`.
+    pub fn to_armor(&self) -> String {
+        let mut w = Writer::with_tag(b"tm/v1/secret-key");
+        w.str(SIG_ALG).fixed(&self.seed);
+        enc::armor("SECRET KEY", &w.finish())
+    }
+
+    pub fn from_armor(text: &str) -> Result<Self> {
+        let raw = enc::dearmor("SECRET KEY", text)?;
+        let mut r = Reader::expect_tag(&raw, b"tm/v1/secret-key")?;
+        if r.str()? != SIG_ALG {
+            return Err(Error::decode("unsupported secret key algorithm"));
+        }
+        let mut seed: [u8; 32] = r.fixed()?;
+        r.finish()?;
+        let k = Self::from_seed(&seed);
+        zeroize::Zeroize::zeroize(&mut seed);
+        Ok(k)
+    }
+
+    pub fn load(path: &Path) -> Result<Self> {
+        let text =
+            std::fs::read_to_string(path).map_err(|e| Error::decode(format!("cannot read {}: {e}", path.display())))?;
+        Self::from_armor(&text)
+    }
+
+    /// Write `<prefix>.key` (mode 0600, never overwritten) and `<prefix>.pub`.
+    pub fn save(&self, prefix: &Path) -> Result<()> {
+        write_new(&with_ext(prefix, "key"), self.to_armor().as_bytes(), 0o600)?;
+        write_new(&with_ext(prefix, "pub"), self.public.to_armor().as_bytes(), 0o644)?;
         Ok(())
     }
+}
 
-    pub fn public_key(&self) -> &[u8] {
-        &self.public_key
-    }
-
-    pub fn key_id(&self) -> Vec<u8> {
-        key_id(&self.public_key)
-    }
-
-    pub fn sign(&self, ctx: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
-        let sig = sig_impl()?;
-        let sk = sig
-            .secret_key_from_bytes(&self.secret_key)
-            .ok_or_else(|| anyhow!("invalid secret key"))?;
-        let s = sig
-            .sign_with_ctx_str(msg, ctx, sk)
-            .map_err(|e| anyhow!("{ALGORITHM_NAME} signing failed: {e:?}"))?;
-        Ok(s.into_vec())
+impl fmt::Debug for SigningKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SigningKey({})", self.id().short())
     }
 }
 
-/// `Ok(false)` for a bad signature or malformed key/signature bytes;
-/// `Err` only if liboqs itself cannot be initialised.
-pub fn verify(public_key: &[u8], ctx: &[u8], msg: &[u8], signature: &[u8]) -> Result<bool> {
-    let sig = sig_impl()?;
-    let Some(pk) = sig.public_key_from_bytes(public_key) else {
-        return Ok(false);
-    };
-    let Some(s) = sig.signature_from_bytes(signature) else {
-        return Ok(false);
-    };
-    Ok(sig.verify_with_ctx_str(msg, s, ctx, pk).is_ok())
+pub fn with_ext(prefix: &Path, ext: &str) -> std::path::PathBuf {
+    let mut s = prefix.as_os_str().to_owned();
+    s.push(".");
+    s.push(ext);
+    s.into()
 }
 
-pub fn is_valid_public_key(public_key: &[u8]) -> bool {
-    sig_impl()
-        .map(|s| s.public_key_from_bytes(public_key).is_some())
-        .unwrap_or(false)
-}
-
-pub fn read_hex_file(path: &Path) -> Result<Vec<u8>> {
-    let text = std::fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    hex::decode(text.trim()).with_context(|| format!("{} does not contain valid hex", path.display()))
-}
-
-pub fn write_new_file(path: &Path, data: &[u8], mode: u32) -> Result<()> {
+/// Create a file that must not exist yet.
+pub fn write_new(path: &Path, data: &[u8], mode: u32) -> Result<()> {
+    use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -183,278 +326,141 @@ pub fn write_new_file(path: &Path, data: &[u8], mode: u32) -> Result<()> {
     let _ = mode;
     let mut f = opts
         .open(path)
-        .with_context(|| format!("failed to create {} (refusing to overwrite)", path.display()))?;
-    f.write_all(data)
-        .with_context(|| format!("failed to write {}", path.display()))?;
+        .map_err(|e| Error::decode(format!("cannot create {} (refusing to overwrite): {e}", path.display())))?;
+    f.write_all(data)?;
     Ok(())
 }
 
 // ============================================================================
-// CANONICAL ENCODING
+// KEM
 // ============================================================================
-//
-// Signed bytes are a fixed binary layout, not JSON, so any implementation in
-// any language can rebuild them exactly:
-//   u8 / i64      big-endian, fixed width
-//   bytes / str   u32 big-endian length, then the raw bytes (UTF-8 for str)
-//   option<str>   0x00, or 0x01 followed by str
-//   uuid          16 raw bytes
-//   capabilities  u32 count, then each as str (its string form)
 
-struct Enc(Vec<u8>);
+/// Ephemeral ML-KEM-768 decapsulation key. Dropped (and zeroised by the
+/// underlying crate) after one handshake, which gives forward secrecy.
+pub struct KemSecret(<MlKem768 as Kem>::DecapsulationKey);
 
-impl Enc {
-    fn new() -> Self {
-        Enc(Vec::with_capacity(4096))
+pub fn kem_generate() -> (KemSecret, Vec<u8>) {
+    let (dk, ek) = MlKem768::generate_keypair();
+    (KemSecret(dk), ek.to_bytes().to_vec())
+}
+
+/// Returns `(ciphertext, shared_secret)`.
+pub fn kem_encapsulate(ek: &[u8]) -> Result<(Vec<u8>, [u8; 32])> {
+    let ek = <MlKem768 as Kem>::EncapsulationKey::new_from_slice(ek)
+        .map_err(|_| Error::crypto("invalid ML-KEM-768 encapsulation key"))?;
+    let (ct, ss) = ek.encapsulate();
+    Ok((ct.to_vec(), ss.into()))
+}
+
+impl KemSecret {
+    pub fn decapsulate(&self, ct: &[u8]) -> Result<[u8; 32]> {
+        let ss = self
+            .0
+            .decapsulate_slice(ct)
+            .map_err(|_| Error::crypto("invalid ML-KEM-768 ciphertext"))?;
+        Ok(ss.into())
     }
-    fn u8(&mut self, v: u8) -> &mut Self {
-        self.0.push(v);
-        self
-    }
-    fn i64(&mut self, v: i64) -> &mut Self {
-        self.0.extend_from_slice(&v.to_be_bytes());
-        self
-    }
-    fn bytes(&mut self, b: &[u8]) -> &mut Self {
-        self.0.extend_from_slice(&(b.len() as u32).to_be_bytes());
-        self.0.extend_from_slice(b);
-        self
-    }
-    fn str(&mut self, s: &str) -> &mut Self {
-        self.bytes(s.as_bytes())
-    }
-    fn opt_str(&mut self, s: Option<&str>) -> &mut Self {
-        match s {
-            None => self.u8(0),
-            Some(s) => self.u8(1).str(s),
+}
+
+// ============================================================================
+// AEAD
+// ============================================================================
+
+/// One direction of an encrypted record stream: ChaCha20-Poly1305 with a
+/// 64-bit counter nonce. The counter never wraps (the stream errors first).
+pub struct RecordKey {
+    cipher: ChaCha20Poly1305,
+    seq: u64,
+}
+
+impl RecordKey {
+    pub fn new(key: [u8; 32]) -> Self {
+        Self {
+            cipher: ChaCha20Poly1305::new(&chacha20poly1305::Key::from(key)),
+            seq: 0,
         }
     }
-    fn uuid(&mut self, u: &Uuid) -> &mut Self {
-        self.0.extend_from_slice(u.as_bytes());
-        self
-    }
-    fn caps(&mut self, caps: &[Capability]) -> &mut Self {
-        self.0.extend_from_slice(&(caps.len() as u32).to_be_bytes());
-        for c in caps {
-            self.str(&c.to_string());
-        }
-        self
-    }
-    fn finish(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.0)
-    }
-}
 
-/// The "to be signed" bytes of a certificate: every field except the signature.
-pub fn certificate_tbs(c: &Certificate) -> Vec<u8> {
-    let mut e = Enc::new();
-    e.u8(c.version)
-        .uuid(&c.cert_id)
-        .uuid(&c.agent_id)
-        .uuid(&c.owner_id)
-        .str(&c.agent_name)
-        .bytes(&c.agent_public_key)
-        .bytes(&c.model_hash)
-        .opt_str(c.model_label.as_deref())
-        .u8(c.trust_level.as_u8())
-        .caps(&c.capabilities)
-        .i64(c.not_before)
-        .i64(c.not_after)
-        .bytes(&c.issuer_key_id);
-    e.finish()
-}
-
-/// Full certificate bytes (tbs plus signature), used in handshake transcripts.
-pub fn certificate_bytes(c: &Certificate) -> Vec<u8> {
-    let mut e = Enc::new();
-    e.bytes(&certificate_tbs(c)).bytes(&c.signature);
-    e.finish()
-}
-
-/// Bytes a bot signs to request a certificate. Includes the CA key id so a
-/// request made for one CA cannot be replayed to another.
-pub fn request_tbs(
-    agent_id: &Uuid,
-    timestamp: i64,
-    nonce: &[u8],
-    capabilities: &[Capability],
-    issuer_key_id: &[u8],
-) -> Vec<u8> {
-    let mut e = Enc::new();
-    e.uuid(agent_id)
-        .i64(timestamp)
-        .bytes(nonce)
-        .caps(capabilities)
-        .bytes(issuer_key_id);
-    e.finish()
-}
-
-/// Length-prefixed SHA3-256 over several parts.
-pub fn hash_parts(parts: &[&[u8]]) -> [u8; 32] {
-    let mut h = Sha3_256::new();
-    for p in parts {
-        h.update((p.len() as u32).to_be_bytes());
-        h.update(p);
+    fn nonce(seq: u64) -> chacha20poly1305::Nonce {
+        let mut n = [0u8; 12];
+        n[4..].copy_from_slice(&seq.to_be_bytes());
+        chacha20poly1305::Nonce::from(n)
     }
-    h.finalize().into()
-}
 
-// ============================================================================
-// CERTIFICATE SIGNING / VERIFICATION
-// ============================================================================
+    fn next(&mut self) -> Result<u64> {
+        let s = self.seq;
+        self.seq = s
+            .checked_add(1)
+            .filter(|&n| n < u64::MAX)
+            .ok_or_else(|| Error::crypto("record counter exhausted"))?;
+        Ok(s)
+    }
 
-/// Set `issuer_key_id` and `signature` on a fully populated certificate.
-pub fn sign_certificate(ca: &KeyPair, cert: &mut Certificate) -> Result<()> {
-    cert.issuer_key_id = ca.key_id();
-    cert.signature = ca.sign(CTX_CERT, &certificate_tbs(cert))?;
-    Ok(())
-}
+    pub fn seal(&mut self, aad: &[u8], msg: &[u8]) -> Result<Vec<u8>> {
+        let seq = self.next()?;
+        let aad = [aad, &seq.to_be_bytes()].concat();
+        self.cipher
+            .encrypt(&Self::nonce(seq), Payload { msg, aad: &aad })
+            .map_err(|_| Error::crypto("encryption failed"))
+    }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum CertError {
-    #[error("unsupported certificate version {0}")]
-    UnsupportedVersion(u8),
-    #[error("certificate was issued by a different CA")]
-    WrongIssuer,
-    #[error("certificate signature is invalid")]
-    BadSignature,
-    #[error("certificate is not valid yet")]
-    NotYetValid,
-    #[error("certificate has expired")]
-    Expired,
-    #[error("crypto error: {0}")]
-    Crypto(String),
-}
-
-/// Offline check against a pinned CA public key. This is what a peer runs
-/// before accepting a connection. It does not check revocation; for that,
-/// ask the CA (`GET /certificates/:id/status`) or rely on short lifetimes.
-pub fn verify_certificate(cert: &Certificate, ca_public_key: &[u8], now: i64) -> Result<(), CertError> {
-    if cert.version != CERT_VERSION {
-        return Err(CertError::UnsupportedVersion(cert.version));
+    pub fn open(&mut self, aad: &[u8], ct: &[u8]) -> Result<Vec<u8>> {
+        let seq = self.next()?;
+        let aad = [aad, &seq.to_be_bytes()].concat();
+        self.cipher
+            .decrypt(&Self::nonce(seq), Payload { msg: ct, aad: &aad })
+            .map_err(|_| Error::crypto("record authentication failed"))
     }
-    // Always verify with the pinned key, never with anything the certificate supplies.
-    if cert.issuer_key_id != key_id(ca_public_key) {
-        return Err(CertError::WrongIssuer);
-    }
-    match verify(ca_public_key, CTX_CERT, &certificate_tbs(cert), &cert.signature) {
-        Ok(true) => {}
-        Ok(false) => return Err(CertError::BadSignature),
-        Err(e) => return Err(CertError::Crypto(e.to_string())),
-    }
-    if now + CLOCK_SKEW_SECS < cert.not_before {
-        return Err(CertError::NotYetValid);
-    }
-    if now >= cert.not_after {
-        return Err(CertError::Expired);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use crate::model::TrustLevel;
 
-    /// Issue a certificate without a database, for tests.
-    pub(crate) fn test_cert(
-        ca: &KeyPair,
-        agent: &KeyPair,
-        level: TrustLevel,
-        caps: Vec<Capability>,
-        now: i64,
-    ) -> Certificate {
-        let mut cert = Certificate {
-            version: CERT_VERSION,
-            cert_id: Uuid::new_v4(),
-            agent_id: Uuid::new_v4(),
-            owner_id: Uuid::new_v4(),
-            agent_name: "test-bot".into(),
-            agent_public_key: agent.public_key().to_vec(),
-            model_hash: sha3_256(b"weights").to_vec(),
-            model_label: Some("test-model".into()),
-            trust_level: level,
-            capabilities: crate::model::canonical_capabilities(&caps),
-            not_before: now,
-            not_after: now + level.validity_secs(),
-            issuer_key_id: vec![],
-            signature: vec![],
-        };
-        sign_certificate(ca, &mut cert).unwrap();
-        cert
+    #[test]
+    fn sign_verify_and_context_separation() {
+        let k = SigningKey::generate().unwrap();
+        let sig = k.sign(Ctx::Test, b"msg").unwrap();
+        assert_eq!(sig.len(), SIGNATURE_LEN);
+        assert!(k.public().verify(Ctx::Test, b"msg", &sig));
+        assert!(!k.public().verify(Ctx::Grant, b"msg", &sig));
+        assert!(!k.public().verify(Ctx::Test, b"msh", &sig));
+        assert!(!k.public().verify(Ctx::Test, b"msg", &sig[1..]));
     }
 
     #[test]
-    fn keypair_roundtrip_and_mismatch() {
-        let a = KeyPair::generate().unwrap();
-        let b = KeyPair::generate().unwrap();
-        assert!(KeyPair::from_bytes(a.public_key.clone(), a.secret_key.clone()).is_ok());
-        assert!(KeyPair::from_bytes(a.public_key.clone(), b.secret_key.clone()).is_err());
+    fn secret_key_armor_roundtrip() {
+        let k = SigningKey::generate().unwrap();
+        let k2 = SigningKey::from_armor(&k.to_armor()).unwrap();
+        assert_eq!(k.public(), k2.public());
+        let pk = PublicKey::from_armor(&k.public().to_armor()).unwrap();
+        assert_eq!(&pk, k.public());
     }
 
     #[test]
-    fn context_strings_separate_signatures() {
-        let k = KeyPair::generate().unwrap();
-        let s = k.sign(CTX_REQUEST, b"msg").unwrap();
-        assert!(verify(k.public_key(), CTX_REQUEST, b"msg", &s).unwrap());
-        assert!(!verify(k.public_key(), CTX_CERT, b"msg", &s).unwrap());
+    fn key_id_roundtrip() {
+        let k = SigningKey::generate().unwrap();
+        let id = k.id();
+        assert_eq!(KeyId::parse(&id.to_string()).unwrap(), id);
+        assert!(id.to_string().starts_with("tm1"));
     }
 
     #[test]
-    fn certificate_verifies_and_survives_json() {
-        let ca = KeyPair::generate().unwrap();
-        let bot = KeyPair::generate().unwrap();
-        let now = unix_now();
-        let cert = test_cert(&ca, &bot, TrustLevel::Registered, vec![Capability::ReadInventory], now);
-        assert_eq!(verify_certificate(&cert, ca.public_key(), now), Ok(()));
+    fn kem_and_records() {
+        let (dk, ek) = kem_generate();
+        assert_eq!(ek.len(), KEM_EK_LEN);
+        let (ct, ss1) = kem_encapsulate(&ek).unwrap();
+        assert_eq!(ct.len(), KEM_CT_LEN);
+        let ss2 = dk.decapsulate(&ct).unwrap();
+        assert_eq!(ss1, ss2);
 
-        let json = serde_json::to_string(&cert).unwrap();
-        let back: Certificate = serde_json::from_str(&json).unwrap();
-        assert_eq!(verify_certificate(&back, ca.public_key(), now), Ok(()));
-    }
-
-    #[test]
-    fn tampering_is_detected() {
-        let ca = KeyPair::generate().unwrap();
-        let bot = KeyPair::generate().unwrap();
-        let now = unix_now();
-        let mut cert = test_cert(&ca, &bot, TrustLevel::Registered, vec![], now);
-        cert.capabilities.push(Capability::SpendMoney);
-        assert_eq!(
-            verify_certificate(&cert, ca.public_key(), now),
-            Err(CertError::BadSignature)
-        );
-    }
-
-    #[test]
-    fn other_ca_and_expiry_are_rejected() {
-        let ca = KeyPair::generate().unwrap();
-        let rogue = KeyPair::generate().unwrap();
-        let bot = KeyPair::generate().unwrap();
-        let now = unix_now();
-        let cert = test_cert(&rogue, &bot, TrustLevel::VerifiedOwner, vec![], now);
-        assert_eq!(
-            verify_certificate(&cert, ca.public_key(), now),
-            Err(CertError::WrongIssuer)
-        );
-
-        let cert = test_cert(&ca, &bot, TrustLevel::Registered, vec![], now);
-        let later = now + TrustLevel::Registered.validity_secs();
-        assert_eq!(
-            verify_certificate(&cert, ca.public_key(), later),
-            Err(CertError::Expired)
-        );
-    }
-
-    #[test]
-    fn canonical_encoding_distinguishes_none_and_empty() {
-        let ca = KeyPair::generate().unwrap();
-        let bot = KeyPair::generate().unwrap();
-        let now = unix_now();
-        let mut a = test_cert(&ca, &bot, TrustLevel::Registered, vec![], now);
-        let mut b = a.clone();
-        a.model_label = None;
-        b.model_label = Some(String::new());
-        assert_ne!(certificate_tbs(&a), certificate_tbs(&b));
+        let key: [u8; 32] = kdf("test", &[&ss1]);
+        let (mut a, mut b) = (RecordKey::new(key), RecordKey::new(key));
+        let c1 = a.seal(b"ad", b"one").unwrap();
+        let c2 = a.seal(b"ad", b"two").unwrap();
+        assert_eq!(b.open(b"ad", &c1).unwrap(), b"one");
+        // Replaying c1 fails: the receiver's counter moved on.
+        assert!(b.open(b"ad", &c1).is_err());
+        let _ = c2;
     }
 }

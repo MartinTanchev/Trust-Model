@@ -1,57 +1,34 @@
 [package]
-name = "ai-ca"
-version = "0.2.0"
+name = "trust-model"
+version = "1.0.0"
 edition = "2021"
-description = "Certificate authority for AI agents: bots hold their own ML-DSA keys and need a CA-signed certificate to open connections"
+rust-version = "1.89"
+description = "Post-quantum trust for AI agents: offline-verifiable delegation chains, trust levels, a transparency log and an authenticated encrypted channel"
+repository = "https://github.com/MartinTanchev/Trust-Model"
+readme = "README.md"
 
 [lib]
-name = "ai_ca"
+name = "trust_model"
 path = "src/lib.rs"
 
 [[bin]]
-name = "ai-ca-server"
-path = "src/main.rs"
+name = "tm"
+path = "src/bin/tm.rs"
 
-[[bin]]
-name = "ai-ca-cli"
-path = "src/cli/main.rs"
-
+# Deliberately small: audited RustCrypto primitives and the OS RNG. No async
+# runtime, no database, no serde. Everything else is std.
 [dependencies]
-# Async runtime
-tokio = { version = "1", features = ["full"] }
+ml-dsa = { version = "0.1.2", features = ["zeroize"] }
+ml-kem = { version = "0.3.4", features = ["getrandom", "zeroize"] }
+chacha20poly1305 = "0.11"
+sha3 = "0.12"
+shake = "0.1"
+getrandom = { version = "0.4", features = ["sys_rng"] }
+zeroize = "1.8"
 
-# Web framework
-axum = { version = "0.7", features = ["json"] }
-tower-http = { version = "0.5", features = ["trace"] }
+# Lattice crypto is slow unoptimised; keep debug builds and tests usable.
+[profile.dev.package."*"]
+opt-level = 3
 
-# Database (runtime queries only: builds without a live DATABASE_URL)
-sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
-
-# Serialization
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-
-# Crypto: ML-DSA-65 (FIPS 204) via liboqs
-oqs = { version = "0.11", default-features = false, features = ["std", "ml_dsa"] }
-sha3 = "0.10"
-rand = "0.8"
-hex = "0.4"
-
-# IDs and time
-uuid = { version = "1", features = ["v4", "serde"] }
-chrono = { version = "0.4", features = ["serde"] }
-
-# Error handling
-thiserror = "1"
-anyhow = "1"
-
-# Logging
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-
-# CLI
-clap = { version = "4", features = ["derive", "env"] }
-reqwest = { version = "0.12", features = ["json"] }
-
-# Config
-dotenvy = "0.15"
+[profile.test.package."*"]
+opt-level = 3

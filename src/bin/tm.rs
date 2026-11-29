@@ -17,6 +17,27 @@ use trust_model::issuer::{self, Enrollment, IssueRequest, Issuer};
 use trust_model::log::{self as tlog, Checkpoint, LogEntry, LogStore};
 use trust_model::policy::TrustPolicy;
 
+// `println!` panics when stdout is closed early (e.g. `tm inspect | head -1`).
+// A CLI should just stop writing instead, so all output goes through these.
+macro_rules! out {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($t)*);
+    }};
+}
+macro_rules! out_raw {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = write!(std::io::stdout(), $($t)*);
+    }};
+}
+macro_rules! err {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
 const USAGE: &str = "\
 tm: post-quantum trust for AI agents
 
@@ -143,14 +164,14 @@ fn fmt_time(t: i64) -> String {
 
 fn print_credential(c: &Credential) {
     for (i, g) in c.grants.iter().enumerate() {
-        println!(
+        out!(
             "  [{i}] {:<11} '{}'  {}",
             g.kind.to_string(),
             g.subject_name,
             g.subject()
         );
-        println!("        issuer {}   {}", g.issuer.short(), level::name(g.level));
-        println!("        caps   {}", g.capabilities);
+        out!("        issuer {}   {}", g.issuer.short(), level::name(g.level));
+        out!("        caps   {}", g.capabilities);
         let mut cav = format!("max-depth {}", g.caveats.max_depth);
         if let Some(l) = g.caveats.spend_limit {
             cav += &format!(", spend-limit {l}");
@@ -161,15 +182,15 @@ fn print_credential(c: &Credential) {
                 a.iter().map(|k| k.short()).collect::<Vec<_>>().join(",")
             );
         }
-        println!("        limits {cav}");
+        out!("        limits {cav}");
         if let Some(m) = &g.model_hash {
-            println!("        model  {}", enc::hex(m));
+            out!("        model  {}", enc::hex(m));
         }
-        println!("        valid  {} .. {}", fmt_time(g.not_before), fmt_time(g.not_after));
-        println!("        id     {}", g.id());
+        out!("        valid  {} .. {}", fmt_time(g.not_before), fmt_time(g.not_after));
+        out!("        id     {}", g.id());
     }
     for a in &c.attestations {
-        println!(
+        out!(
             "  attestation by {}: \"{}\" (model {}, expires {})",
             a.auditor.short(),
             a.statement,
@@ -178,7 +199,7 @@ fn print_credential(c: &Credential) {
         );
     }
     for r in &c.receipts {
-        println!(
+        out!(
             "  receipt: leaf {} in log {} at size {}",
             r.leaf_index,
             r.checkpoint.log_id.short(),
@@ -192,16 +213,16 @@ fn run(raw: Vec<String>) -> Result<ExitCode> {
     let cmd: Vec<&str> = a.pos.iter().map(String::as_str).collect();
     let now = app::now();
     match cmd.as_slice() {
-        [] | ["help"] => print!("{USAGE}"),
+        [] | ["help"] => out_raw!("{USAGE}"),
 
         ["keygen", name] => {
             let k = SigningKey::generate()?;
             k.save(Path::new(name))?;
-            println!("{}", k.id());
-            eprintln!("wrote {name}.key (secret) and {name}.pub");
+            out!("{}", k.id());
+            err!("wrote {name}.key (secret) and {name}.pub");
         }
-        ["id", file] => println!("{}", key_id_of_file(Path::new(file))?),
-        ["hash", file] => println!("{}", enc::hex(&crypto::sha3_file(Path::new(file))?)),
+        ["id", file] => out!("{}", key_id_of_file(Path::new(file))?),
+        ["hash", file] => out!("{}", enc::hex(&crypto::sha3_file(Path::new(file))?)),
 
         ["owner-grant"] => {
             let authority = SigningKey::load(&a.path("authority")?)?;
@@ -267,7 +288,7 @@ fn run(raw: Vec<String>) -> Result<ExitCode> {
             let days: i64 = a.num("days")?.unwrap_or(90);
             let att = Attestation::sign(&auditor, model, a.req("statement")?, now - 60, now + days * 86_400)?;
             std::fs::write(a.path("out")?, att.to_armor())?;
-            println!("attested model {} by {}", enc::hex(&model), auditor.id().short());
+            out!("attested model {} by {}", enc::hex(&model), auditor.id().short());
         }
 
         ["attach"] => {
@@ -278,7 +299,7 @@ fn run(raw: Vec<String>) -> Result<ExitCode> {
                 cred.attestations.push(att);
             }
             cred.save(&path)?;
-            println!("attached ({} attestation(s))", cred.attestations.len());
+            out!("attached ({} attestation(s))", cred.attestations.len());
         }
 
         ["enroll"] => {
@@ -303,7 +324,7 @@ fn run(raw: Vec<String>) -> Result<ExitCode> {
                 model_hash: a.model()?,
             };
             let p = e.save(&a.path("dir")?)?;
-            println!("enrolled {} -> {}", e.agent.short(), p.display());
+            out!("enrolled {} -> {}", e.agent.short(), p.display());
         }
 
         ["issuer"] => {
@@ -319,7 +340,7 @@ fn run(raw: Vec<String>) -> Result<ExitCode> {
                 log,
             };
             let l = TcpListener::bind(a.req("listen")?)?;
-            eprintln!(
+            err!(
                 "issuer {} listening on {}",
                 iss.identity.key.id().short(),
                 l.local_addr()?
@@ -329,11 +350,11 @@ fn run(raw: Vec<String>) -> Result<ExitCode> {
                 s.set_read_timeout(Some(Duration::from_secs(30)))?;
                 let peer = s.peer_addr().map(|p| p.to_string()).unwrap_or_default();
                 match iss.handle(s, app::now()) {
-                    Ok(ids) if ids.is_empty() => eprintln!("{peer}: no credential issued"),
+                    Ok(ids) if ids.is_empty() => err!("{peer}: no credential issued"),
                     Ok(ids) => ids
                         .iter()
-                        .for_each(|id| eprintln!("{peer}: issued credential to {}", id.short())),
-                    Err(e) => eprintln!("{peer}: {e}"),
+                        .for_each(|id| err!("{peer}: issued credential to {}", id.short())),
+                    Err(e) => err!("{peer}: {e}"),
                 }
             }
         }
@@ -358,28 +379,28 @@ fn run(raw: Vec<String>) -> Result<ExitCode> {
             let path = a.path("cred")?;
             let cred = store.log_credential(&Credential::load(&path)?, &key, now)?;
             cred.save(&path)?;
-            println!("logged; tree size {}, root {}", store.size(), enc::hex(&store.root()));
+            out!("logged; tree size {}, root {}", store.size(), enc::hex(&store.root()));
         }
         ["log", "revoke"] => {
             let mut store = LogStore::open(&a.path("dir")?)?;
             let id = GrantId::parse(a.req("grant")?)?;
             if store.find_grant(&id).is_none() {
-                eprintln!("note: grant {id} is not in this log; revoking anyway");
+                err!("note: grant {id} is not in this log; revoking anyway");
             }
             let i = store.revoke(id, a.req("reason")?, now)?;
-            println!("revocation logged at index {i}; publish a fresh revocation list");
+            out!("revocation logged at index {i}; publish a fresh revocation list");
         }
         ["log", "revocations"] => {
             let store = LogStore::open(&a.path("dir")?)?;
             let rl = store.revocation_list(&SigningKey::load(&a.path("log-key")?)?, now)?;
             std::fs::write(a.path("out")?, rl.to_armor())?;
-            println!("{} revoked grant(s), tree size {}", rl.revoked.len(), rl.size);
+            out!("{} revoked grant(s), tree size {}", rl.revoked.len(), rl.size);
         }
         ["log", "checkpoint"] => {
             let store = LogStore::open(&a.path("dir")?)?;
             let cp = store.checkpoint(&SigningKey::load(&a.path("log-key")?)?, now)?;
             std::fs::write(a.path("out")?, cp.to_armor())?;
-            println!("size {} root {}", cp.size, enc::hex(&cp.root));
+            out!("size {} root {}", cp.size, enc::hex(&cp.root));
         }
         ["log", "consistency"] => {
             let store = LogStore::open(&a.path("dir")?)?;
@@ -390,14 +411,14 @@ fn run(raw: Vec<String>) -> Result<ExitCode> {
             }
             let proof = store.consistency_proof(old.size);
             if tlog::verify_consistency(old.size, store.size(), &old.root, &store.root(), &proof) {
-                println!(
+                out!(
                     "consistent: size {} -> {} ({} proof hashes)",
                     old.size,
                     store.size(),
                     proof.len()
                 );
             } else {
-                println!("INCONSISTENT: the log no longer extends the old checkpoint");
+                out!("INCONSISTENT: the log no longer extends the old checkpoint");
                 return Ok(ExitCode::from(3));
             }
         }
@@ -405,18 +426,18 @@ fn run(raw: Vec<String>) -> Result<ExitCode> {
             let store = LogStore::open(&a.path("dir")?)?;
             for (i, e) in store.entries().iter().enumerate() {
                 match e {
-                    LogEntry::Grant(g) => println!("{i:>5}  grant       {} '{}' {}", g.kind, g.subject_name, g.id()),
+                    LogEntry::Grant(g) => out!("{i:>5}  grant       {} '{}' {}", g.kind, g.subject_name, g.id()),
                     LogEntry::Revocation { grant_id, reason, at } => {
-                        println!("{i:>5}  revocation  {grant_id} \"{reason}\" ({})", fmt_time(*at))
+                        out!("{i:>5}  revocation  {grant_id} \"{reason}\" ({})", fmt_time(*at))
                     }
-                    LogEntry::Attestation(at) => println!(
+                    LogEntry::Attestation(at) => out!(
                         "{i:>5}  attestation {} \"{}\"",
                         &enc::hex(&at.model_hash)[..16],
                         at.statement
                     ),
                 }
             }
-            println!("size {} root {}", store.size(), enc::hex(&store.root()));
+            out!("size {} root {}", store.size(), enc::hex(&store.root()));
         }
 
         ["inspect"] => {
@@ -428,18 +449,18 @@ fn run(raw: Vec<String>) -> Result<ExitCode> {
             };
             match policy.admit(&cred, None, now) {
                 Ok(v) => {
-                    println!("\n{label}: ACCEPTED");
-                    println!("  holder   '{}' {}", v.name, v.subject);
-                    println!("  level    {}", level::name(v.level));
-                    println!("  caps     {}", v.capabilities);
-                    println!("  logged   {}", if v.logged { "yes" } else { "no" });
+                    out!("\n{label}: ACCEPTED");
+                    out!("  holder   '{}' {}", v.name, v.subject);
+                    out!("  level    {}", level::name(v.level));
+                    out!("  caps     {}", v.capabilities);
+                    out!("  logged   {}", if v.logged { "yes" } else { "no" });
                     if let Some(o) = &v.owner_name {
-                        println!("  owner    '{o}'");
+                        out!("  owner    '{o}'");
                     }
-                    println!("  expires  {}", fmt_time(v.not_after));
+                    out!("  expires  {}", fmt_time(v.not_after));
                 }
                 Err(e) => {
-                    println!("\n{label}: REJECTED: {e}");
+                    out!("\n{label}: REJECTED: {e}");
                     return Ok(ExitCode::from(2));
                 }
             }
@@ -449,7 +470,7 @@ fn run(raw: Vec<String>) -> Result<ExitCode> {
             let me = Arc::new(identity(&a)?);
             let policy = Arc::new(TrustPolicy::load(&a.path("policy")?)?);
             let l = TcpListener::bind(a.req("listen")?)?;
-            eprintln!(
+            err!(
                 "'{}' serving on {}",
                 me.cred.leaf().map(|g| g.subject_name.as_str()).unwrap_or("?"),
                 l.local_addr()?
@@ -462,14 +483,14 @@ fn run(raw: Vec<String>) -> Result<ExitCode> {
                     let addr = s.peer_addr().map(|p| p.to_string()).unwrap_or_default();
                     match channel::accept(s, &me, &policy, app::now()) {
                         Ok(mut chan) => {
-                            eprintln!(
+                            err!(
                                 "{addr}: '{}' {} ({})",
                                 chan.peer.name,
                                 chan.peer.subject.short(),
                                 level::name(chan.peer.level)
                             );
                             let r = app::serve(&mut chan, &policy, |peer, req| {
-                                eprintln!(
+                                err!(
                                     "  {} -> {} {}",
                                     peer.name,
                                     req.action,
@@ -478,10 +499,10 @@ fn run(raw: Vec<String>) -> Result<ExitCode> {
                                 Ok(format!("done: {}", req.action).into_bytes())
                             });
                             if let Err(e) = r {
-                                eprintln!("{addr}: {e}");
+                                err!("{addr}: {e}");
                             }
                         }
-                        Err(e) => eprintln!("{addr}: refused: {e}"),
+                        Err(e) => err!("{addr}: refused: {e}"),
                     }
                 });
             }
@@ -493,20 +514,20 @@ fn run(raw: Vec<String>) -> Result<ExitCode> {
             let s = TcpStream::connect(a.req("connect")?)?;
             s.set_read_timeout(Some(Duration::from_secs(30)))?;
             let mut chan = channel::connect(s, &me, &policy, now)?;
-            eprintln!("connected to '{}' ({})", chan.peer.name, level::name(chan.peer.level));
+            err!("connected to '{}' ({})", chan.peer.name, level::name(chan.peer.level));
             let resp = chan.call(&Request::new(
                 a.req("action")?,
                 a.num("amount")?,
                 a.get("body").unwrap_or("").as_bytes(),
             ))?;
             match resp.status {
-                Status::Ok => println!("OK: {}", resp.text()),
+                Status::Ok => out!("OK: {}", resp.text()),
                 Status::Denied => {
-                    println!("DENIED: {}", resp.text());
+                    out!("DENIED: {}", resp.text());
                     return Ok(ExitCode::from(2));
                 }
                 Status::Failed => {
-                    println!("FAILED: {}", resp.text());
+                    out!("FAILED: {}", resp.text());
                     return Ok(ExitCode::from(1));
                 }
             }
@@ -526,7 +547,7 @@ fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("tm: {e}");
+            err!("tm: {e}");
             ExitCode::FAILURE
         }
     }

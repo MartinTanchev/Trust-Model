@@ -95,7 +95,7 @@ step "Inspect the sub-agent's chain"
 $TM inspect --cred reader.cred --policy shop.policy
 
 step "Revoke the bot. The shop reloads its policy; bot and sub-agent are both refused"
-BOT_GRANT=$($TM inspect --cred bot.cred --policy bot.policy | awk '/^  \[1\]/{f=1} f && $1 == "id" {print $2; exit}')
+BOT_GRANT=$($TM inspect --cred bot.cred --policy bot.policy | awk '/^  \[1\]/{f=1} f && $1 == "id" && !done {print $2; done=1}')
 $TM log revoke --dir log --grant "$BOT_GRANT" --reason "decommissioned"
 $TM log revocations --dir log --log-key log.key --out revoked.tmr
 kill %2; sleep 0.2

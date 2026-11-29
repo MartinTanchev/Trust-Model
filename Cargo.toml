@@ -1,9 +1,10 @@
 [package]
 name = "trust-model"
-version = "1.0.0"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Post-quantum trust for AI agents: offline-verifiable delegation chains, trust levels, a transparency log and an authenticated encrypted channel"
+license = "MIT OR Apache-2.0"
 repository = "https://github.com/MartinTanchev/Trust-Model"
 readme = "README.md"
 

@@ -1,7 +1,8 @@
 [package]
 name = "ai-ca"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+description = "Certificate authority for AI agents: bots hold their own ML-DSA keys and need a CA-signed certificate to open connections"
 
 [lib]
 name = "ai_ca"
@@ -21,30 +22,24 @@ tokio = { version = "1", features = ["full"] }
 
 # Web framework
 axum = { version = "0.7", features = ["json"] }
-tower = "0.4"
-tower-http = { version = "0.5", features = ["trace", "cors"] }
+tower-http = { version = "0.5", features = ["trace"] }
 
-# Database
-sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "json"] }
+# Database (runtime queries only: builds without a live DATABASE_URL)
+sqlx = { version = "0.7", features = ["runtime-tokio-rustls", "postgres", "uuid", "chrono", "json", "migrate", "macros"] }
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# Crypto
+# Crypto: ML-DSA-65 (FIPS 204) via liboqs
+oqs = { version = "0.11", default-features = false, features = ["std", "ml_dsa"] }
 sha3 = "0.10"
-digest = "0.10"
-oqs = { version = "0.9", default-features = false, features = ["dilithium"] }
 rand = "0.8"
 hex = "0.4"
-base64 = "0.22"
 
 # IDs and time
 uuid = { version = "1", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
-
-# Auth / API keys
-argon2 = "0.5"
 
 # Error handling
 thiserror = "1"
@@ -60,6 +55,3 @@ reqwest = { version = "0.12", features = ["json"] }
 
 # Config
 dotenvy = "0.15"
-
-[dev-dependencies]
-axum-test = "14"
